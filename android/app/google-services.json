@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "64952102918",
+    "project_id": "fishapp-8d1b5",
+    "storage_bucket": "fishapp-8d1b5.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:64952102918:android:955bd52eb28bc176f11387",
+        "android_client_info": {
+          "package_name": "com.example.fishapp"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "64952102918-pj0ld8pd2cavinofag47b5ej1n4nc3pi.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.example.fishapp",
+            "certificate_hash": "c13975a86e465002254bca7425dadd2d701a0336"
+          }
+        },
+        {
+          "client_id": "64952102918-no1m9lg7jnbbmo557emfsfvsei3mrcn7.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCTA-H3I_iv6fQ2k9zlF5NU-GAZUVIPyjI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "64952102918-no1m9lg7jnbbmo557emfsfvsei3mrcn7.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
