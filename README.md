@@ -62,21 +62,60 @@ The Admin SDK bypasses Firestore Security Rules, so protect the credential file.
 
 The app also stores alerts in the top-level `alerts` collection. Actuator
 commands are written to `tanks/n1.command` with `actuator`, `cmd`, `operator`,
-and `updated_at` fields. The Pi must watch that field and write
-`last_command_ack` after processing a command.
+`expires_at`, and `updated_at` fields. The Pi must reject commands after
+`expires_at`, validate the supported actuator/action pair again, and write
+`last_command_ack` after processing a command. Firestore rules cannot protect
+the Pi's local actuator interface; the Pi must independently authenticate and
+validate every command.
 
 ## Firebase setup
 
 - Enable Email/Password sign-in in Firebase Authentication.
+- Keep email verification enabled; verified email is required for staff access.
 - Register a Web app in the Firebase project and enable Google sign-in if you
   want Google authentication in the browser. Add the development and deployed
   web hostnames to Firebase Authentication's authorized domains.
 - Create a Cloud Firestore database.
-- Configure Firestore Security Rules to allow authenticated staff to read the
-  tank and alert documents and to perform the app's required updates. Do not
-  leave the database in test mode for production.
+- Provision at least one verified manager account as described below before
+  deploying. Then publish the Firestore rules with
+  `firebase deploy --only firestore:rules --project fishapp-8d1b5`.
+  This invitation flow uses Firebase Authentication and Firestore only; it does
+  not require Cloud Functions or the Blaze plan. Free-plan quotas still apply.
+  Do not leave the database in test mode for production.
 - Make sure the Android app's `google-services.json` belongs to this Firebase
   project.
+- Register the iOS app with its exact bundle identifier and add its
+  `GoogleService-Info.plist` to the Runner target in Xcode for Firebase
+  initialization. The app shows local alert notifications on Android and iOS
+  while it is open. This uses the existing Firestore listener and does not
+  require Cloud Functions, FCM, or a billing plan. Notifications are not
+  delivered while the app is backgrounded or closed.
+
+### Provisioning staff access
+
+Before deploying, an administrator must create a Firestore document at
+`staff/{firebase-auth-uid}` for at least one verified manager. Otherwise nobody
+will be able to issue invitations or access hatchery data. The document must
+contain `name` (string), `email` (exactly matching the Firebase Auth email),
+`role` (`manager`), and `active` (`true`). Provision this initial manager
+through a trusted administrator account. Afterward, the app can create a staff
+profile only by atomically redeeming a valid invitation.
+
+All active staff can read tank and alert data, edit feeding plans, create alerts,
+and acknowledge alerts. Technicians can send the supported feeder commands.
+Managers can create, edit, and delete tanks and delete alerts. Biologists and
+managers can record an alert's real cause. Removing a staff document or setting
+`active` to `false` blocks subsequent Firestore access.
+
+After deploying the rules, a manager can create an email-bound, 24-hour
+invitation from the person-add button in the app. The app generates a random
+code; it is not stored in local SQLite. Only its SHA-256 hash and invitation
+metadata are stored in Firestore. Give the displayed code only to its intended
+recipient; they register with that email, verify it, then sign in and redeem
+the code on the login screen. Firestore rules require the invitation and staff
+profile to be consumed/created together, bind redemption to the invited email,
+and prevent re-use. Clients cannot list invitations or create staff profiles
+without a valid invitation.
 
 For web, provide the Firebase Web app's API key, app ID, sender ID, and project
 ID in `lib/firebase_options.dart`. This file contains the Web app config from
@@ -93,4 +132,29 @@ flutter build web
 ```shell
 flutter pub get
 flutter run
+```
+
+## Android release build
+
+Release builds must use a private upload keystore; the debug signing key is not
+used for release. Create one locally:
+
+```shell
+keytool -genkey -v -keystore android/app/upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+```
+
+Create `android/key.properties` (already ignored by Git) with the keystore
+passwords and alias:
+
+```properties
+storePassword=<keystore-password>
+keyPassword=<key-password>
+keyAlias=upload
+storeFile=upload-keystore.jks
+```
+
+Build an obfuscated APK and keep the symbol files private for crash analysis:
+
+```shell
+flutter build apk --release --obfuscate --split-debug-info=build/debug-info
 ```

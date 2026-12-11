@@ -35,6 +35,7 @@ class AlertsTab extends StatelessWidget {
                 ),
                 TextField(
                   controller: messageController,
+                  maxLength: 500,
                   decoration: const InputDecoration(labelText: 'Message'),
                   autofocus: true,
                 ),
@@ -108,37 +109,49 @@ class AlertsTab extends StatelessWidget {
             padding: const EdgeInsets.only(bottom: 12),
             child: Column(
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: () => _createAlert(context),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Créer une alerte'),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () async {
-                          try {
-                            await controller.simulateAlert();
-                          } catch (error) {
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Impossible de créer l\'alerte test : $error',
-                                  ),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final createButton = FilledButton.icon(
+                      onPressed: () => _createAlert(context),
+                      icon: const Icon(Icons.add),
+                      label: const Text('Créer une alerte'),
+                    );
+                    final testButton = OutlinedButton(
+                      onPressed: () async {
+                        try {
+                          await controller.simulateAlert();
+                        } catch (error) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  'Impossible de créer l\'alerte test : $error',
                                 ),
-                              );
-                            }
+                              ),
+                            );
                           }
-                        },
-                        child: const Text('Alerte test'),
-                      ),
-                    ),
-                  ],
+                        }
+                      },
+                      child: const Text('Alerte test'),
+                    );
+                    if (constraints.maxWidth < 480) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          createButton,
+                          const SizedBox(height: 8),
+                          testButton,
+                        ],
+                      );
+                    }
+                    return Row(
+                      children: [
+                        Expanded(child: createButton),
+                        const SizedBox(width: 8),
+                        Expanded(child: testButton),
+                      ],
+                    );
+                  },
                 ),
                 if (controller.alerts.isEmpty)
                   const Padding(
@@ -185,7 +198,10 @@ class AlertsTab extends StatelessWidget {
                     ),
                     IconButton(
                       tooltip: 'Supprimer l\'alerte',
-                      onPressed: () => _deleteAlert(context, alert),
+                      onPressed:
+                          controller.currentUser?.role == StaffRole.manager
+                          ? () => _deleteAlert(context, alert)
+                          : null,
                       icon: const Icon(Icons.delete_outline),
                     ),
                   ],

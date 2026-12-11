@@ -1,0 +1,322 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function staffPath(userId) {
+      return /databases/$(database)/documents/staff/$(userId);
+    }
+
+    function invitePath(inviteId) {
+      return /databases/$(database)/documents/invites/$(inviteId);
+    }
+
+    function validStaffRole(role) {
+      return role in ['technician', 'manager', 'biologist'];
+    }
+
+    function activeStaff() {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && exists(staffPath(request.auth.uid))
+        && get(staffPath(request.auth.uid)).data.active == true
+        && get(staffPath(request.auth.uid)).data.email == request.auth.token.email
+        && get(staffPath(request.auth.uid)).data.role in [
+          'technician',
+          'manager',
+          'biologist'
+        ];
+    }
+
+    function hasRole(role) {
+      return activeStaff()
+        && get(staffPath(request.auth.uid)).data.role == role;
+    }
+
+    function validInviteCreation(inviteId) {
+      let data = request.resource.data;
+      return inviteId.matches('^[0-9a-f]{64}$')
+        && data.keys().hasAll([
+          'email',
+          'role',
+          'createdByUid',
+          'createdAt',
+          'usedAt',
+          'usedByUid'
+        ])
+        && data.keys().hasOnly([
+          'email',
+          'role',
+          'createdByUid',
+          'createdAt',
+          'usedAt',
+          'usedByUid'
+        ])
+        && data.email is string
+        && data.email.size() > 0
+        && data.email.size() <= 254
+        && data.email == data.email.lower()
+        && validStaffRole(data.role)
+        && data.createdByUid == request.auth.uid
+        && data.createdAt == request.time
+        && data.usedAt == null
+        && data.usedByUid == null;
+    }
+
+    function validInviteRedemption(inviteId) {
+      let profilePath = staffPath(request.auth.uid);
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && inviteId.matches('^[0-9a-f]{64}$')
+        && resource.data.email == request.auth.token.email.lower()
+        && validStaffRole(resource.data.role)
+        && resource.data.usedAt == null
+        && resource.data.usedByUid == null
+        && resource.data.createdAt is timestamp
+        && resource.data.createdAt + duration.value(86400, 's')
+          > request.time
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['usedAt', 'usedByUid'])
+        && request.resource.data.usedAt == request.time
+        && request.resource.data.usedByUid == request.auth.uid
+        && existsAfter(profilePath)
+        && getAfter(profilePath).data.inviteId == inviteId
+        && getAfter(profilePath).data.active == true
+        && getAfter(profilePath).data.email == request.auth.token.email
+        && getAfter(profilePath).data.role == resource.data.role;
+    }
+
+    function validStaffInviteCreate(userId) {
+      let data = request.resource.data;
+      let invitedPath = invitePath(data.inviteId);
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && userId == request.auth.uid
+        && data.keys().hasAll([
+          'name',
+          'email',
+          'role',
+          'active',
+          'inviteId',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'name',
+          'email',
+          'role',
+          'active',
+          'inviteId',
+          'createdAt'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.email == request.auth.token.email
+        && validStaffRole(data.role)
+        && data.active == true
+        && data.inviteId is string
+        && data.inviteId.matches('^[0-9a-f]{64}$')
+        && data.createdAt == request.time
+        && existsAfter(invitedPath)
+        && getAfter(invitedPath).data.usedByUid == request.auth.uid
+        && getAfter(invitedPath).data.usedAt == request.time
+        && getAfter(invitedPath).data.email == request.auth.token.email.lower()
+        && getAfter(invitedPath).data.role == data.role;
+    }
+
+    function validTankDocument(data) {
+      return data.keys().hasAll([
+          'name',
+          'mode',
+          'status',
+          'fish_count',
+          'feeder_status',
+          'last_command_ack',
+          'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'name',
+          'mode',
+          'status',
+          'fish_count',
+          'feeder_status',
+          'last_command_ack',
+          'updated_at'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.mode is string
+        && data.mode.size() > 0
+        && data.mode.size() <= 50
+        && data.status == 'NOMINAL'
+        && data.fish_count == 0
+        && data.feeder_status == 'EN ATTENTE'
+        && data.last_command_ack == 'Aucune commande récente'
+        && data.updated_at == request.time;
+    }
+
+    function validTankSettingsUpdate() {
+      let data = request.resource.data;
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'name',
+          'mode',
+          'status',
+          'updated_at'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.mode is string
+        && data.mode.size() > 0
+        && data.mode.size() <= 50
+        && data.status == resource.data.status
+        && data.updated_at == request.time;
+    }
+
+    function validTankStatusUpdate() {
+      let data = request.resource.data;
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'updated_at'
+        ])
+        && data.status in ['WARNING', 'NOMINAL']
+        && data.updated_at == request.time;
+    }
+
+    function validFeedingPlanUpdate() {
+      let data = request.resource.data;
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'feeding_plans',
+          'updated_at'
+        ])
+        && data.feeding_plans is map
+        && data.updated_at == request.time;
+    }
+
+    function validCommandUpdate() {
+      let data = request.resource.data;
+      let command = data.command;
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'command',
+          'updated_at'
+        ])
+        && command is map
+        && command.keys().hasAll([
+          'actuator',
+          'cmd',
+          'operator',
+          'expires_at',
+          'updated_at'
+        ])
+        && command.keys().hasOnly([
+          'actuator',
+          'cmd',
+          'operator',
+          'expires_at',
+          'updated_at'
+        ])
+        && command.actuator == 'feeder'
+        && command.cmd in ['OPEN', 'CLOSE']
+        && command.operator == request.auth.token.email
+        && command.expires_at is timestamp
+        && command.expires_at > request.time
+        && command.expires_at <= request.time + duration.value(30, 's')
+        && command.updated_at == request.time
+        && data.updated_at == request.time;
+    }
+
+    match /staff/{userId} {
+      allow get: if signedIn() && request.auth.uid == userId;
+      allow create: if validStaffInviteCreate(userId);
+      allow list, update, delete: if false;
+    }
+
+    match /invites/{inviteId} {
+      allow get: if signedIn()
+        && request.auth.token.email_verified == true
+        && resource.data.email == request.auth.token.email.lower()
+        && resource.data.usedAt == null
+        && resource.data.usedByUid == null
+        && resource.data.createdAt is timestamp
+        && resource.data.createdAt + duration.value(86400, 's')
+          > request.time;
+      allow list: if false;
+      allow create: if hasRole('manager') && validInviteCreation(inviteId);
+      allow update: if validInviteRedemption(inviteId);
+      allow delete: if false;
+    }
+
+    match /tanks/{tankId} {
+      allow read: if activeStaff();
+      allow create: if activeStaff()
+        && validTankDocument(request.resource.data)
+        && (tankId == 'n1'
+          || (hasRole('manager') && tankId.matches('^tank-[0-9]+$')));
+      allow update: if activeStaff()
+        && (
+          (hasRole('manager') && validTankSettingsUpdate())
+          || validTankStatusUpdate()
+          || validFeedingPlanUpdate()
+          || (hasRole('technician') && validCommandUpdate())
+        );
+      allow delete: if hasRole('manager');
+    }
+
+    match /alerts/{alertId} {
+      allow read: if activeStaff();
+      allow create: if activeStaff()
+        && alertId.matches('^ALT-[0-9]+$')
+        && request.resource.data.keys().hasAll([
+          'level',
+          'message',
+          'sent_at',
+          'acknowledged_at',
+          'acknowledged_by',
+          'real_cause'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'level',
+          'message',
+          'sent_at',
+          'acknowledged_at',
+          'acknowledged_by',
+          'real_cause'
+        ])
+        && request.resource.data.level in ['WARNING', 'CRITICAL']
+        && request.resource.data.message is string
+        && request.resource.data.message.size() > 0
+        && request.resource.data.message.size() <= 500
+        && request.resource.data.sent_at == request.time
+        && request.resource.data.acknowledged_at == null
+        && request.resource.data.acknowledged_by == null
+        && request.resource.data.real_cause == null;
+      allow update: if activeStaff()
+        && (
+          (
+            resource.data.acknowledged_at == null
+            && resource.data.acknowledged_by == null
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['acknowledged_at', 'acknowledged_by'])
+            && request.resource.data.acknowledged_at == request.time
+              && request.resource.data.acknowledged_by
+                == get(staffPath(request.auth.uid)).data.name
+          )
+          || (
+            (hasRole('biologist') || hasRole('manager'))
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['real_cause'])
+            && request.resource.data.real_cause in ['REAL', 'FALSE']
+          )
+        );
+      allow delete: if hasRole('manager');
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

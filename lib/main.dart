@@ -1,8 +1,10 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:material_ui/material_ui.dart';
 import 'package:firebase_core/firebase_core.dart';
 
 import 'firebase_options.dart';
+import 'services/alert_notification_service.dart';
 import 'services/hatchery_controller.dart';
 import 'views/login_screen.dart';
 import 'views/main_shell.dart';
@@ -17,6 +19,16 @@ void main() async {
   } catch (error) {
     firebaseInitializationError = error;
     debugPrint('Firebase indisponible: $error');
+  }
+  if (firebaseInitializationError == null &&
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)) {
+    try {
+      await AlertNotificationService.instance.initialize();
+    } catch (error) {
+      debugPrint('Notifications non initialisées: $error');
+    }
   }
   final controller = HatcheryController();
   await controller.initialize();
@@ -53,7 +65,7 @@ class _SmartHatcheryAppState extends State<SmartHatcheryApp> {
           debugShowCheckedModeBanner: false,
           theme: ThemeData(
             colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF0F766E),
+              seedColor: const Color(0xFF0369A1),
             ),
             useMaterial3: true,
           ),

@@ -1,15 +1,58 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/widgets.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/alert.dart';
 import '../models/feeding_meal.dart';
 import '../models/tank.dart';
+import 'alert_notification_service.dart';
+
+const _inviteAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+const _validStaffRoles = {'technician', 'manager', 'biologist'};
+
+String _newInviteCode() {
+  final random = Random.secure();
+  final rawCode = List.generate(
+    20,
+    (_) => _inviteAlphabet[random.nextInt(_inviteAlphabet.length)],
+  ).join();
+  return RegExp(r'.{4}').allMatches(rawCode).map((match) => match[0]).join('-');
+}
+
+String _normalizeInviteCode(String value) {
+  final code = value.replaceAll('-', '').toUpperCase();
+  if (!RegExp(r'^[0123456789ABCDEFGHJKMNPQRSTVWXYZ]{20}$').hasMatch(code)) {
+    throw const FormatException('Le code d’invitation est invalide.');
+  }
+  return code;
+}
+
+String _hashInviteCode(String value) {
+  final code = _normalizeInviteCode(value);
+  return sha256.convert(utf8.encode(code)).toString();
+}
+
+({String name, String mode}) _validatedTankSettings(String name, String mode) {
+  final trimmedName = name.trim();
+  final trimmedMode = mode.trim();
+  if (trimmedName.isEmpty || trimmedName.length > 100) {
+    throw ArgumentError('Tank name must contain 1 to 100 characters.');
+  }
+  final normalizedMode = trimmedMode.isEmpty ? 'AUTO (Vision)' : trimmedMode;
+  if (normalizedMode.length > 50) {
+    throw ArgumentError('Tank mode must be 50 characters or fewer.');
+  }
+  return (name: trimmedName, mode: normalizedMode);
+}
 
 enum StaffRole { technician, manager, biologist }
 
@@ -30,6 +73,8 @@ class HatcheryController extends ChangeNotifier {
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _tanksSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _alertsSub;
   final Map<String, Map<String, dynamic>> _tankDataById = {};
+  final Set<String> _knownAlertIds = {};
+  bool _hasServerAlertBaseline = false;
 
   HatcheryController() {
     if (Firebase.apps.isNotEmpty) {
@@ -42,6 +87,7 @@ class HatcheryController extends ChangeNotifier {
   bool isConnected = false;
   bool isConnecting = false;
   String connectionStatusMessage = 'Déconnecté';
+  String? authenticationError;
   String? initializationError;
   String? firestoreError;
 
@@ -56,8 +102,216 @@ class HatcheryController extends ChangeNotifier {
   final List<ReadingPoint> countHistory = [];
   final List<AlertItem> alerts = [];
   final Map<String, List<FeedingMeal>> _feedingPlans = {};
-
   int? _lastRecordedCount;
+
+  Future<bool> sendVerificationEmailForPendingUser() async {
+    final user = _auth?.currentUser;
+    if (user == null || user.emailVerified) return false;
+
+    try {
+      await user.sendEmailVerification();
+      authenticationError = 'E-mail de vérification envoyé.';
+      notifyListeners();
+      return true;
+    } on FirebaseAuthException catch (error) {
+      debugPrint(
+        'Erreur envoi de vérification Firebase (${error.code}): ${error.message}',
+      );
+      authenticationError = 'Impossible d’envoyer l’e-mail de vérification.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> refreshPendingEmailVerification() async {
+    final auth = _auth;
+    final user = auth?.currentUser;
+    if (auth == null || user == null) return false;
+
+    try {
+      await user.reload();
+      final refreshedUser = auth.currentUser;
+      if (refreshedUser == null) return false;
+      await refreshedUser.getIdToken(true);
+      if (refreshedUser.emailVerified) {
+        final staffMember = await _staffMemberFor(refreshedUser);
+        if (staffMember != null) {
+          currentUser = staffMember;
+          authenticationError = null;
+          notifyListeners();
+          await startRealtimeSync();
+          return true;
+        }
+        authenticationError =
+            'E-mail vérifié. Saisissez votre code d’invitation.';
+      } else {
+        authenticationError = 'Votre adresse e-mail n’est pas encore vérifiée.';
+      }
+      notifyListeners();
+      return refreshedUser.emailVerified;
+    } on FirebaseAuthException catch (error) {
+      debugPrint(
+        'Erreur vérification email Firebase (${error.code}): ${error.message}',
+      );
+      authenticationError = 'Impossible de vérifier l’état de l’e-mail.';
+      notifyListeners();
+      return false;
+    } on FirebaseException catch (error) {
+      debugPrint('Erreur chargement du profil après vérification: $error');
+      authenticationError = 'Impossible de vérifier l’état du compte.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<bool> redeemInvite(String code) async {
+    final auth = _auth;
+    final firestore = _firestore;
+    if (auth == null || firestore == null || auth.currentUser == null) {
+      authenticationError = 'Connectez-vous avant d’utiliser une invitation.';
+      return false;
+    }
+
+    try {
+      await auth.currentUser!.reload();
+      final refreshedUser = auth.currentUser;
+      if (refreshedUser == null) {
+        authenticationError = 'La session a expiré. Connectez-vous à nouveau.';
+        return false;
+      }
+      if (!refreshedUser.emailVerified) {
+        authenticationError =
+            'Vérifiez votre adresse e-mail avant d’utiliser le code.';
+        notifyListeners();
+        return false;
+      }
+      await refreshedUser.getIdToken(true);
+
+      final email = refreshedUser.email;
+      if (email == null || email.isEmpty) {
+        authenticationError = 'Le compte ne possède pas d’adresse e-mail.';
+        notifyListeners();
+        return false;
+      }
+
+      final inviteId = _hashInviteCode(code);
+      final inviteRef = firestore.collection('invites').doc(inviteId);
+      final staffRef = firestore.collection('staff').doc(refreshedUser.uid);
+      final displayName = refreshedUser.displayName?.trim() ?? '';
+      final name = displayName.isEmpty ? email.split('@').first : displayName;
+      if (name.length > 100) {
+        authenticationError = 'Le nom du compte est trop long.';
+        notifyListeners();
+        return false;
+      }
+
+      await firestore.runTransaction((transaction) async {
+        final inviteSnapshot = await transaction.get(inviteRef);
+        final staffSnapshot = await transaction.get(staffRef);
+        final invite = inviteSnapshot.data();
+        if (!inviteSnapshot.exists ||
+            invite == null ||
+            invite['usedAt'] != null ||
+            invite['usedByUid'] != null ||
+            invite['createdAt'] is! Timestamp ||
+            invite['email'] != email.toLowerCase() ||
+            !_validStaffRoles.contains(invite['role'])) {
+          throw StateError(
+            'Code invalide, expiré, déjà utilisé ou associé à un autre e-mail.',
+          );
+        }
+        if (staffSnapshot.exists) {
+          throw StateError('Ce compte est déjà activé.');
+        }
+
+        transaction.update(inviteRef, {
+          'usedAt': FieldValue.serverTimestamp(),
+          'usedByUid': refreshedUser.uid,
+        });
+        transaction.set(staffRef, {
+          'name': name,
+          'email': email,
+          'role': invite['role'],
+          'active': true,
+          'inviteId': inviteId,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      });
+
+      final staffMember = await _staffMemberFor(refreshedUser);
+      if (staffMember == null) {
+        authenticationError =
+            'Activation impossible. Contactez un administrateur.';
+        notifyListeners();
+        return false;
+      }
+
+      currentUser = staffMember;
+      authenticationError = null;
+      notifyListeners();
+      await startRealtimeSync();
+      return true;
+    } on FormatException catch (error) {
+      authenticationError = error.message;
+      notifyListeners();
+      return false;
+    } on StateError catch (error) {
+      authenticationError = error.message;
+      notifyListeners();
+      return false;
+    } on FirebaseException catch (error) {
+      debugPrint('Erreur activation invitation Firebase: $error');
+      authenticationError = error.code == 'permission-denied'
+          ? 'Code invalide, expiré, déjà utilisé ou associé à un autre e-mail.'
+          : 'Impossible de vérifier cette invitation. Réessayez plus tard.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<String> createInvite({
+    required String email,
+    required String role,
+  }) async {
+    if (currentUser?.role != StaffRole.manager) {
+      throw StateError('Only a manager can create staff invitations.');
+    }
+
+    final authUser = _auth?.currentUser;
+    final firestore = _firestore;
+    if (authUser == null || firestore == null) {
+      throw StateError('Firebase is not initialized.');
+    }
+
+    final normalizedEmail = email.trim().toLowerCase();
+    if (normalizedEmail.length > 254 ||
+        !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(normalizedEmail) ||
+        !_validStaffRoles.contains(role)) {
+      throw ArgumentError('Provide a valid email address and staff role.');
+    }
+
+    final code = _newInviteCode();
+    final inviteId = _hashInviteCode(code);
+    await firestore.collection('invites').doc(inviteId).set({
+      'email': normalizedEmail,
+      'role': role,
+      'createdByUid': authUser.uid,
+      'createdAt': FieldValue.serverTimestamp(),
+      'usedAt': null,
+      'usedByUid': null,
+    });
+    return code;
+  }
+
+  bool get hasPendingActivation =>
+      currentUser == null && _auth?.currentUser != null;
+  bool get pendingUserEmailVerified =>
+      _auth?.currentUser?.emailVerified ?? false;
+  String? get pendingUserEmail => _auth?.currentUser?.email;
+
+  String _activationMessage(User user) => user.emailVerified
+      ? 'Compte non activé. Saisissez votre code d’invitation.'
+      : 'Vérifiez votre adresse e-mail, puis saisissez votre code d’invitation.';
 
   Future<void> initialize() async {
     try {
@@ -75,7 +329,15 @@ class HatcheryController extends ChangeNotifier {
       }
 
       final user = _auth!.currentUser;
-      if (user != null) currentUser = _staffMemberFor(user);
+      if (user != null) {
+        final staffMember = await _staffMemberFor(user);
+        if (staffMember == null) {
+          authenticationError = _activationMessage(user);
+          connectionStatusMessage = authenticationError!;
+        } else {
+          currentUser = staffMember;
+        }
+      }
       initializationError = null;
     } catch (error) {
       initializationError = error.toString();
@@ -85,22 +347,65 @@ class HatcheryController extends ChangeNotifier {
     if (currentUser != null) await startRealtimeSync();
   }
 
-  StaffMember _staffMemberFor(User user) {
-    final email = user.email ?? '';
-    final normalizedEmail = email.toLowerCase();
+  Future<StaffMember?> _staffMemberFor(User user) async {
+    final firestore = _firestore;
+    final email = user.email;
+    if (firestore == null ||
+        email == null ||
+        email.isEmpty ||
+        !user.emailVerified) {
+      return null;
+    }
+
+    final document = await firestore.collection('staff').doc(user.uid).get();
+    final profile = document.data();
+    if (profile == null ||
+        profile['active'] != true ||
+        profile['email'] is! String ||
+        profile['email'] != email) {
+      return null;
+    }
+
+    final role = switch (profile['role']) {
+      'technician' => StaffRole.technician,
+      'manager' => StaffRole.manager,
+      'biologist' => StaffRole.biologist,
+      _ => null,
+    };
+    if (role == null) return null;
+
+    final profileName = profile['name'];
     return StaffMember(
-      name: user.displayName ?? email.split('@').first,
+      name: profileName is String && profileName.trim().isNotEmpty
+          ? profileName.trim()
+          : user.displayName ?? email.split('@').first,
       email: email,
-      role: normalizedEmail.contains('bio')
-          ? StaffRole.biologist
-          : StaffRole.technician,
+      role: role,
     );
+  }
+
+  Future<bool> _activateStaffUser(User user) async {
+    authenticationError = null;
+    final staffMember = await _staffMemberFor(user);
+    if (staffMember == null) {
+      currentUser = null;
+      authenticationError = _activationMessage(user);
+      connectionStatusMessage = authenticationError!;
+      notifyListeners();
+      return false;
+    }
+
+    currentUser = staffMember;
+    notifyListeners();
+    await startRealtimeSync();
+    return true;
   }
 
   Future<bool> login(String email, String password) =>
       loginWithFirebase(email, password);
 
   Future<bool> loginWithFirebase(String email, String password) async {
+    authenticationError = null;
     final auth = _auth;
     if (auth == null) {
       connectionStatusMessage = 'Firebase Auth non initialisé';
@@ -108,21 +413,35 @@ class HatcheryController extends ChangeNotifier {
       return false;
     }
 
+    final normalizedEmail = email.trim();
+    if (normalizedEmail.length > 254 ||
+        !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(normalizedEmail) ||
+        password.isEmpty ||
+        password.length > 4096) {
+      authenticationError =
+          'Saisissez une adresse e-mail et un mot de passe valides.';
+      notifyListeners();
+      return false;
+    }
+
     try {
       final credential = await auth.signInWithEmailAndPassword(
-        email: email.trim(),
+        email: normalizedEmail,
         password: password,
       );
       final user = credential.user;
       if (user == null) {
         throw StateError('Firebase n’a retourné aucun utilisateur.');
       }
-      currentUser = _staffMemberFor(user);
-      notifyListeners();
-      await startRealtimeSync();
-      return true;
+      return await _activateStaffUser(user);
     } on FirebaseAuthException catch (error) {
       debugPrint('Erreur login Firebase (${error.code}): ${error.message}');
+      authenticationError = 'Échec de connexion. Vérifiez vos identifiants.';
+      return false;
+    } on FirebaseException catch (error) {
+      debugPrint('Erreur chargement du profil employé: $error');
+      authenticationError =
+          'Impossible de vérifier votre accès. Réessayez plus tard.';
       return false;
     }
   }
@@ -132,6 +451,7 @@ class HatcheryController extends ChangeNotifier {
     String email,
     String password,
   ) async {
+    authenticationError = null;
     final auth = _auth;
     if (auth == null) {
       connectionStatusMessage = 'Firebase Auth non initialisé';
@@ -139,29 +459,46 @@ class HatcheryController extends ChangeNotifier {
       return false;
     }
 
+    final trimmedName = name.trim();
+    final normalizedEmail = email.trim();
+    if (trimmedName.isEmpty ||
+        trimmedName.length > 100 ||
+        normalizedEmail.length > 254 ||
+        !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(normalizedEmail) ||
+        password.length < 6 ||
+        password.length > 4096) {
+      authenticationError =
+          'Vérifiez le nom, l’adresse e-mail et le mot de passe.';
+      notifyListeners();
+      return false;
+    }
+
     try {
       final credential = await auth.createUserWithEmailAndPassword(
-        email: email.trim(),
+        email: normalizedEmail,
         password: password,
       );
       final user = credential.user;
       if (user == null) {
         throw StateError('Firebase n’a retourné aucun utilisateur.');
       }
-      final displayName = name.trim();
-      if (displayName.isNotEmpty) await user.updateDisplayName(displayName);
-      currentUser = StaffMember(
-        name: displayName.isEmpty ? email.split('@').first : displayName,
-        email: email.trim(),
-        role: StaffRole.technician,
-      );
+      await user.updateDisplayName(trimmedName);
+      await user.sendEmailVerification();
+      currentUser = null;
+      authenticationError = 'Vérifiez votre adresse e-mail, puis saisissez votre code d’invitation.';
+      connectionStatusMessage = authenticationError!;
       notifyListeners();
-      await startRealtimeSync();
       return true;
     } on FirebaseAuthException catch (error) {
       debugPrint(
         'Erreur inscription Firebase (${error.code}): ${error.message}',
       );
+      authenticationError =
+          'Inscription impossible. Vérifiez les informations saisies.';
+      return false;
+    } on FirebaseException catch (error) {
+      debugPrint('Erreur chargement du profil employé: $error');
+      authenticationError = 'Compte non autorisé. Contactez un administrateur.';
       return false;
     }
   }
@@ -182,6 +519,7 @@ class HatcheryController extends ChangeNotifier {
   }
 
   Future<bool> signInWithGoogle() async {
+    authenticationError = null;
     final auth = _auth;
     if (auth == null) {
       connectionStatusMessage = 'Firebase Auth non initialisé';
@@ -196,10 +534,7 @@ class HatcheryController extends ChangeNotifier {
         if (user == null) {
           throw StateError('Firebase n’a retourné aucun utilisateur Google.');
         }
-        currentUser = _staffMemberFor(user);
-        notifyListeners();
-        await startRealtimeSync();
-        return true;
+        return await _activateStaffUser(user);
       }
 
       final googleUser = await GoogleSignIn.instance.authenticate();
@@ -215,20 +550,20 @@ class HatcheryController extends ChangeNotifier {
         throw StateError('Firebase n’a retourné aucun utilisateur Google.');
       }
 
-      currentUser = _staffMemberFor(user);
-      notifyListeners();
-      await startRealtimeSync();
-      return true;
+      return await _activateStaffUser(user);
     } on FirebaseAuthException catch (error) {
       debugPrint(
         'Erreur connexion Google Firebase (${error.code}): ${error.message}',
       );
+      authenticationError = 'Connexion Google impossible.';
       return false;
     } on GoogleSignInException catch (error) {
       debugPrint('Connexion Google annulée ou impossible: $error');
+      authenticationError = 'Connexion Google annulée ou impossible.';
       return false;
     } catch (error) {
       debugPrint('Erreur connexion Google: $error');
+      authenticationError = 'Connexion impossible ou compte non autorisé.';
       return false;
     }
   }
@@ -263,6 +598,8 @@ class HatcheryController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      await AlertNotificationService.instance.requestPermission();
+
       final tanksRef = firestore.collection('tanks');
       final defaultTankRef = tanksRef.doc('n1');
       final defaultTank = await defaultTankRef.get();
@@ -429,6 +766,34 @@ class HatcheryController extends ChangeNotifier {
       '${date.day.toString().padLeft(2, '0')}';
 
   void _handleAlertSnapshot(QuerySnapshot<Map<String, dynamic>> snapshot) {
+    if (!_hasServerAlertBaseline) {
+      if (!snapshot.metadata.isFromCache) {
+        _knownAlertIds.addAll(snapshot.docs.map((document) => document.id));
+        _hasServerAlertBaseline = true;
+      }
+    } else {
+      for (final change in snapshot.docChanges) {
+        if (change.type != DocumentChangeType.added ||
+            change.doc.metadata.hasPendingWrites ||
+            !_knownAlertIds.add(change.doc.id) ||
+            WidgetsBinding.instance.lifecycleState !=
+                AppLifecycleState.resumed) {
+          continue;
+        }
+
+        final data = change.doc.data();
+        if (data == null) continue;
+        final alert = _alertFromData(change.doc.id, data);
+        unawaited(
+          AlertNotificationService.instance.showAlert(
+            id: alert.id,
+            level: alert.level,
+            message: alert.message,
+          ),
+        );
+      }
+    }
+
     alerts
       ..clear()
       ..addAll(snapshot.docs.map(_alertFromDocument));
@@ -438,10 +803,11 @@ class HatcheryController extends ChangeNotifier {
 
   AlertItem _alertFromDocument(
     QueryDocumentSnapshot<Map<String, dynamic>> document,
-  ) {
-    final data = document.data();
+  ) => _alertFromData(document.id, document.data());
+
+  AlertItem _alertFromData(String id, Map<String, dynamic> data) {
     return AlertItem(
-        id: document.id,
+        id: id,
         level: data['level'] is String ? data['level'] as String : 'WARNING',
         message: data['message'] is String ? data['message'] as String : '',
         sentAt: _dateFromFirestore(data['sent_at']) ?? DateTime.now(),
@@ -479,6 +845,8 @@ class HatcheryController extends ChangeNotifier {
     await _alertsSub?.cancel();
     _tanksSub = null;
     _alertsSub = null;
+    _knownAlertIds.clear();
+    _hasServerAlertBaseline = false;
   }
 
   void selectTank(String id) {
@@ -490,13 +858,12 @@ class HatcheryController extends ChangeNotifier {
   }
 
   Future<void> createTank(String name, String mode) async {
-    final trimmedName = name.trim();
-    if (trimmedName.isEmpty) throw ArgumentError('Tank name is required.');
+    final settings = _validatedTankSettings(name, mode);
     final firestore = _requireFirestore();
     final id = 'tank-${DateTime.now().microsecondsSinceEpoch}';
     await firestore.collection('tanks').doc(id).set({
-      'name': trimmedName,
-      'mode': mode.trim().isEmpty ? 'AUTO (Vision)' : mode.trim(),
+      'name': settings.name,
+      'mode': settings.mode,
       'status': 'NOMINAL',
       'fish_count': 0,
       'feeder_status': 'EN ATTENTE',
@@ -506,11 +873,10 @@ class HatcheryController extends ChangeNotifier {
   }
 
   Future<void> updateTank(Tank updatedTank, String name, String mode) async {
-    final trimmedName = name.trim();
-    if (trimmedName.isEmpty) throw ArgumentError('Tank name is required.');
+    final settings = _validatedTankSettings(name, mode);
     await _requireFirestore().collection('tanks').doc(updatedTank.id).set({
-      'name': trimmedName,
-      'mode': mode.trim().isEmpty ? 'AUTO (Vision)' : mode.trim(),
+      'name': settings.name,
+      'mode': settings.mode,
       'status': updatedTank.status,
       'updated_at': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
@@ -539,8 +905,11 @@ class HatcheryController extends ChangeNotifier {
     required String message,
   }) async {
     final trimmedMessage = message.trim();
-    if (trimmedMessage.isEmpty) {
-      throw ArgumentError('Alert message is required.');
+    if (!const {'WARNING', 'CRITICAL'}.contains(level)) {
+      throw ArgumentError('Unsupported alert level.');
+    }
+    if (trimmedMessage.isEmpty || trimmedMessage.runes.length > 500) {
+      throw ArgumentError('Alert message must contain 1 to 500 characters.');
     }
     final firestore = _requireFirestore();
     final alertId = 'ALT-${DateTime.now().microsecondsSinceEpoch}';
@@ -590,6 +959,9 @@ class HatcheryController extends ChangeNotifier {
   );
 
   Future<void> recordIncidentCause(AlertItem alert, String cause) async {
+    if (!const {'REAL', 'FALSE'}.contains(cause)) {
+      throw ArgumentError('Unsupported incident cause.');
+    }
     await _requireFirestore().collection('alerts').doc(alert.id).update({
       'real_cause': cause,
     });
@@ -600,12 +972,18 @@ class HatcheryController extends ChangeNotifier {
     if (user == null || !user.isOperator) {
       throw StateError('Only a technician can send actuator commands.');
     }
+    if (actuator != 'feeder' || !const ['OPEN', 'CLOSE'].contains(action)) {
+      throw ArgumentError('Unsupported actuator command.');
+    }
 
     await _requireFirestore().collection('tanks').doc(tank.id).set({
       'command': {
         'actuator': actuator,
         'cmd': action,
         'operator': user.email,
+        'expires_at': Timestamp.fromDate(
+          DateTime.now().add(const Duration(seconds: 30)),
+        ),
         'updated_at': FieldValue.serverTimestamp(),
       },
       'updated_at': FieldValue.serverTimestamp(),
